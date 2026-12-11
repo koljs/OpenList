@@ -34,14 +34,18 @@ type DeviceCodeResp struct {
 	Interval                int    `json:"interval"`   // 建议轮询间隔(秒), 实测 2
 }
 
-// 文件列表请求 (Web 端协议)
+// 文件列表请求 (Skill 规范参数)
 type FileListReq struct {
-	ParentId  string `json:"parentId"`
-	Page      int    `json:"page"`
-	PageSize  int    `json:"pageSize"`
-	OrderBy   int    `json:"orderBy"`
-	SortType  int    `json:"sortType"`
-	FileTypes []int  `json:"fileTypes"`
+	ParentId          string `json:"parentId"`
+	Page              int    `json:"page"`
+	PageSize          int    `json:"pageSize"`
+	DirType           int    `json:"dirType"`
+	OrderBy           int    `json:"orderBy"`
+	SortType          int    `json:"sortType"`
+	FileTypes         []int  `json:"fileTypes"`
+	ResType           int    `json:"resType"`
+	NeedPlayRecord    bool   `json:"needPlayRecord"`
+	NeedSubFolderStat bool   `json:"needSubFolderStat"`
 }
 
 // 文件列表响应

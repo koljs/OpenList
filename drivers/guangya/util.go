@@ -1,13 +1,13 @@
 package guangya
 
 import (
-	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +16,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/go-resty/resty/v2"
+	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/skip2/go-qrcode"
 )
@@ -23,9 +24,14 @@ import (
 const (
 	apiBaseUrl     = "https://api.guangyapan.com"
 	accountBaseUrl = "https://account.guangyapan.com"
-	// Web 端 client_id (与安卓端 aMe_eFSlkrbQXpUV 不同, Web 端允许本地生成设备ID)
-	clientId = "aMe-8VSlkrbQXpUR"
-	webUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+	// 官方 Skill 专属 client_id (guangyapan-drive SDK, 与 Agent 协议一致)
+	clientId     = "atcFkeidp8ndm9yC"
+	sdkVersion   = "guangyapan-drive/1.0.3"
+	sdkVersionC  = "28"
+	platformVer  = "13"
+	agentName    = "OpenList"
+	skillWebUA   = "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	oauthDNSUUID = "6ba7b8109dad11d180b400c04fd430c8" // RFC 4122 DNS namespace
 )
 
 // Token 状态管理
@@ -36,40 +42,39 @@ type tokenManager struct {
 	expiresAt    time.Time
 }
 
-// generateDeviceId 本地生成 32 位 hex 设备ID (与官方 Web 端行为一致, 授权后即为独立设备)
+// generateDeviceId 按 Skill 规则生成确定性设备ID:
+// UUIDv5(namespace=DNS, name="guangyapan-drive:{agentName}"), 同一 agentName 恒定不变
 func generateDeviceId() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		// fallback: 时间戳
+	ns, err := uuid.Parse(oauthDNSUUID)
+	if err != nil {
 		return fmt.Sprintf("%x", time.Now().UnixNano())
 	}
-	return hex.EncodeToString(b)
+	return uuid.NewSHA1(ns, []byte("guangyapan-drive:"+agentName)).String()
 }
 
-// commonHeaders Web 端公共请求头
+// commonHeaders 官方 Skill (Agent) 公共请求头
 func commonHeaders() map[string]string {
+	agent := url.PathEscape(agentName)
 	return map[string]string{
-		"Accept":             "application/json, text/plain, */*",
+		"Accept":             "application/json",
 		"Content-Type":       "application/json",
-		"Referer":            "https://www.guangyupan.com/",
-		"User-Agent":         webUA,
-		"Accept-Language":    "zh-CN",
-		"X-Client-Id":        clientId,
-		"X-Client-Version":   "0.0.1",
-		"X-Device-Model":     "chrome%2F147.0.0.0",
-		"X-Device-Name":      "PC-Chrome",
-		"X-Net-Work-Type":    "NONE",
-		"X-Os-Version":       "Win32",
-		"X-Platform-Version": "1",
-		"X-Protocol-Version": "301",
-		"X-Provider-Name":    "NONE",
-		"X-Sdk-Version":      "9.0.2",
+		"User-Agent":         fmt.Sprintf("Mozilla/5.0 (X11; %s) %s %s", agent, skillWebUA, sdkVersion),
+		"x-device-name":      agent,
+		"x-device-model":     agent,
+		"x-platform-version": platformVer,
+		"dt":                 platformVer,
+		"av":                 "1.0.3",
+		"vc":                 sdkVersionC,
+		"x-client-id":        clientId,
 	}
 }
 
-// deviceSign 生成 Web 端设备签名 (固定填充, 与官方 Web 客户端行为一致)
-func deviceSign(deviceId string) string {
-	return "wdi10." + deviceId + "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+// skillAgentHeaders Skill 头 + 设备ID (设备ID 在 UUIDv5 格式时才携带, 与 Skill 行为一致)
+func skillAgentHeaders(deviceId string) map[string]string {
+	headers := commonHeaders()
+	headers["did"] = deviceId
+	headers["x-device-id"] = deviceId
+	return headers
 }
 
 // 请求封装 (带自动刷新)
@@ -86,16 +91,9 @@ func (d *GuangYa) request(method, baseUrl, path string, callback base.ReqCallbac
 	token := d.tokenMu.token
 	d.tokenMu.mu.Unlock()
 
-	// Web 端公共头 + 设备头 + 认证头
-	headers := commonHeaders()
-	headers["X-Device-Id"] = d.DeviceId
-	headers["X-Device-Sign"] = deviceSign(d.DeviceId)
+	// Skill 公共头 + 设备头 + 认证头
+	headers := skillAgentHeaders(d.DeviceId)
 	headers["Authorization"] = "Bearer " + token
-	headers["Did"] = d.DeviceId
-	headers["Dt"] = "4"
-	headers["did"] = d.DeviceId
-	headers["dt"] = "4"
-	headers["accessToken"] = token
 	req.SetHeaders(headers)
 
 	var r Resp
@@ -167,9 +165,12 @@ func (d *GuangYa) doRefreshToken() error {
 	}
 
 	req := base.RestyClient.R()
-	req.SetHeaders(commonHeaders())
-	req.SetHeader("X-Device-Id", d.DeviceId)
-	req.SetHeader("X-Device-Sign", deviceSign(d.DeviceId))
+	// Skill refresh 请求规范: agentHeaders + x-sdk-version/x-protocol-version/x-action
+	headers := skillAgentHeaders(d.DeviceId)
+	headers["x-sdk-version"] = sdkVersion
+	headers["x-protocol-version"] = "301"
+	headers["x-action"] = "401"
+	req.SetHeaders(headers)
 
 	req.SetBody(map[string]interface{}{
 		"grant_type":    "refresh_token",
@@ -221,9 +222,7 @@ func (d *GuangYa) doRefreshToken() error {
 // getDeviceCode 获取设备码与二维码链接
 func (d *GuangYa) getDeviceCode() (*DeviceCodeResp, error) {
 	req := base.RestyClient.R()
-	req.SetHeaders(commonHeaders())
-	req.SetHeader("X-Device-Id", d.DeviceId)
-	req.SetHeader("X-Device-Sign", deviceSign(d.DeviceId))
+	req.SetHeaders(skillAgentHeaders(d.DeviceId))
 
 	req.SetBody(map[string]string{
 		"scope":     "user",
@@ -249,9 +248,7 @@ func (d *GuangYa) getDeviceCode() (*DeviceCodeResp, error) {
 // pollDeviceCode 轮询设备码授权状态
 func (d *GuangYa) pollDeviceCode(deviceCode string) (*TokenResp, error) {
 	req := base.RestyClient.R()
-	req.SetHeaders(commonHeaders())
-	req.SetHeader("X-Device-Id", d.DeviceId)
-	req.SetHeader("X-Device-Sign", deviceSign(d.DeviceId))
+	req.SetHeaders(skillAgentHeaders(d.DeviceId))
 
 	req.SetBody(map[string]string{
 		"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
@@ -342,7 +339,7 @@ func (d *GuangYa) genQRCode(stateText string) error {
 	return fmt.Errorf("need scan: \n%s", qrPage)
 }
 
-// ===================== 业务 API (Web 端协议) =====================
+// ===================== 业务 API (官方 Skill 规范协议) =====================
 
 // API 请求 (api.guangyapan.com)
 func (d *GuangYa) apiRequest(method, path string, callback base.ReqCallback, out interface{}) error {
@@ -352,14 +349,18 @@ func (d *GuangYa) apiRequest(method, path string, callback base.ReqCallback, out
 // 获取文件列表
 func (d *GuangYa) getFileList(parentId string, page int) ([]FileInfo, error) {
 	var resp FileListResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/get_file_list", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/file/get_file_list", func(req *resty.Request) {
 		req.SetBody(FileListReq{
-			ParentId:  parentId,
-			Page:      page,
-			PageSize:  50,
-			OrderBy:   3,
-			SortType:  1,
-			FileTypes: []int{},
+			ParentId:          parentId,
+			Page:              page,
+			PageSize:          50,
+			DirType:           0,
+			OrderBy:           3,
+			SortType:          1,
+			FileTypes:         []int{},
+			ResType:           0,
+			NeedPlayRecord:    false,
+			NeedSubFolderStat: true,
 		})
 	}, &resp)
 	if err != nil {
@@ -371,7 +372,7 @@ func (d *GuangYa) getFileList(parentId string, page int) ([]FileInfo, error) {
 // 获取下载链接 (同时返回 CDN 加速令牌, 参考 guangya-pan-android DownloadResp)
 func (d *GuangYa) getDownloadUrl(fileId string) (*DownloadResp, error) {
 	var resp DownloadResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/get_res_download_url", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/get_res_download_url", func(req *resty.Request) {
 		req.SetBody(DownloadReq{
 			RequestId: "",
 			FileId:    fileId,
@@ -389,8 +390,9 @@ func (d *GuangYa) getDownloadUrl(fileId string) (*DownloadResp, error) {
 // 获取资产信息
 func (d *GuangYa) getAssets() (*AssetsResp, error) {
 	var resp AssetsResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizassets.s/v1/get_assets", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/assets/v1/get_assets", func(req *resty.Request) {
 		req.SetBody(map[string]interface{}{
+			"needRights":      true,
 			"needTrafficData": true,
 		})
 	}, &resp)
@@ -412,14 +414,8 @@ func (d *GuangYa) getUserInfo() (*UserInfo, error) {
 	currentToken := d.tokenMu.token
 	d.tokenMu.mu.Unlock()
 
-	headers := commonHeaders()
-	headers["X-Device-Id"] = d.DeviceId
-	headers["X-Device-Sign"] = deviceSign(d.DeviceId)
+	headers := skillAgentHeaders(d.DeviceId)
 	headers["Authorization"] = "Bearer " + currentToken
-	headers["Did"] = d.DeviceId
-	headers["Dt"] = "4"
-	headers["did"] = d.DeviceId
-	headers["dt"] = "4"
 	headers["accessToken"] = currentToken
 	req.SetHeaders(headers)
 
@@ -450,7 +446,7 @@ func (d *GuangYa) getUserInfo() (*UserInfo, error) {
 // 新建文件夹
 func (d *GuangYa) createDir(parentId, dirName string) (*CreateDirResp, error) {
 	var resp CreateDirResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/create_dir", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/file/create_dir", func(req *resty.Request) {
 		req.SetBody(CreateDirReq{
 			FailIfNameExist: false,
 			ParentId:        parentId,
@@ -465,7 +461,7 @@ func (d *GuangYa) createDir(parentId, dirName string) (*CreateDirResp, error) {
 
 // 重命名文件
 func (d *GuangYa) renameFile(fileId, newName string) error {
-	return d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/rename", func(req *resty.Request) {
+	return d.apiRequest(http.MethodPost, "/userres/v1/file/rename", func(req *resty.Request) {
 		req.SetBody(RenameReq{
 			NewName: newName,
 			FileId:  fileId,
@@ -476,7 +472,7 @@ func (d *GuangYa) renameFile(fileId, newName string) error {
 // 移动文件
 func (d *GuangYa) moveFile(fileIds []string, parentId string) (string, error) {
 	var resp MoveFileResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/move_file", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/file/move_file", func(req *resty.Request) {
 		req.SetBody(MoveFileReq{
 			FileIds:  fileIds,
 			ParentId: parentId,
@@ -491,7 +487,7 @@ func (d *GuangYa) moveFile(fileIds []string, parentId string) (string, error) {
 // 复制文件
 func (d *GuangYa) copyFile(fileIds []string, parentId string) (string, error) {
 	var resp CopyFileResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/copy_file", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/file/copy_file", func(req *resty.Request) {
 		req.SetBody(CopyFileReq{
 			FileIds:  fileIds,
 			ParentId: parentId,
@@ -506,6 +502,7 @@ func (d *GuangYa) copyFile(fileIds []string, parentId string) (string, error) {
 // 删除文件
 func (d *GuangYa) deleteFile(fileIds []string) (string, error) {
 	var resp DeleteFileResp
+	// Skill 未提供删除端点, 沿用 nd.biz 老路由 (官方 OpenList 驱动亦走此路由, 实测可用)
 	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/file/delete_file", func(req *resty.Request) {
 		req.SetBody(DeleteFileReq{
 			FileIds: fileIds,
@@ -520,7 +517,7 @@ func (d *GuangYa) deleteFile(fileIds []string) (string, error) {
 // 获取任务状态
 func (d *GuangYa) getTaskStatus(taskId string) (*TaskStatusResp, error) {
 	var resp TaskStatusResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/get_task_status", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/get_task_status", func(req *resty.Request) {
 		req.SetBody(TaskStatusReq{
 			TaskId: taskId,
 		})
@@ -559,7 +556,7 @@ func (d *GuangYa) waitForTask(taskId string, timeout time.Duration) error {
 // 获取上传凭证
 func (d *GuangYa) getUploadCredential(fileSize int64, fileName, parentId, gcid string) (*UploadCredentialResp, error) {
 	var resp UploadCredentialResp
-	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/get_res_center_token", func(req *resty.Request) {
+	err := d.apiRequest(http.MethodPost, "/userres/v1/get_res_center_token", func(req *resty.Request) {
 		req.SetBody(UploadCredentialReq{
 			Res: UploadCredentialRes{
 				FileSize: fileSize,

@@ -18,7 +18,7 @@ var config = driver.Config{
 	DefaultRoot: "",
 	LocalSort:   false,
 	NoUpload:    false,
-	Alert:       "推荐扫码授权: 选择「扫码授权」后直接保存, 用光鸭云盘App扫描提示中的二维码并确认, 然后再次点击保存即可完成登录, 无需抓包。",
+	Alert:       "驱动已迁移至官方 Skill 规范协议 (guangyapan-drive SDK), 历史配置需重新扫码授权: 选择「扫码授权」后直接保存, 用光鸭云盘App扫描提示中的二维码并确认, 然后再次点击保存即可完成登录。",
 }
 
 func init() {

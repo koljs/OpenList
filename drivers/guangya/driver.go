@@ -3,8 +3,10 @@ package guangya
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -111,8 +113,9 @@ func (d *GuangYa) Link(ctx context.Context, file model.Obj, args model.LinkArgs)
 
 	// CDN 会校验 UA / X-Device-Id / guid / did 与签发签名 URL 的设备一致,
 	// 缺头会被判定非官方客户端或直接降速 (参考 guangya-pan-android ClientHeaders.kt)
+	agent := url.PathEscape(agentName)
 	header := http.Header{
-		"User-Agent":  []string{webUA},
+		"User-Agent":  []string{fmt.Sprintf("Mozilla/5.0 (X11; %s) %s %s", agent, skillWebUA, sdkVersion)},
 		"X-Device-Id": []string{d.DeviceId},
 		"guid":        []string{d.DeviceId},
 		"did":         []string{d.DeviceId},
