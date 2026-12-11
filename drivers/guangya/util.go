@@ -349,60 +349,6 @@ func (d *GuangYa) apiRequest(method, path string, callback base.ReqCallback, out
 	return d.request(method, apiBaseUrl, path, callback, out)
 }
 
-// Account 请求 (account.guangyapan.com) - 使用 token manager 中的最新 token
-func (d *GuangYa) accountRequestNoRefresh(method, path string, callback base.ReqCallback, out interface{}) error {
-	u := accountBaseUrl + path
-	req := base.RestyClient.R()
-
-	d.tokenMu.mu.Lock()
-	currentToken := d.tokenMu.token
-	d.tokenMu.mu.Unlock()
-
-	headers := commonHeaders()
-	headers["X-Device-Id"] = d.DeviceId
-	headers["X-Device-Sign"] = deviceSign(d.DeviceId)
-	headers["Authorization"] = "Bearer " + currentToken
-	headers["Did"] = d.DeviceId
-	headers["Dt"] = "4"
-	headers["did"] = d.DeviceId
-	headers["dt"] = "4"
-	headers["accessToken"] = currentToken
-	req.SetHeaders(headers)
-
-	var r Resp
-	req.SetResult(&r)
-
-	if callback != nil {
-		callback(req)
-	}
-
-	resp, err := req.Execute(method, u)
-	if err != nil {
-		return err
-	}
-
-	if !resp.IsSuccess() {
-		return errors.New("HTTP error: " + resp.Status())
-	}
-
-	if r.Msg != "success" && r.Msg != "" {
-		return errors.New(r.Msg)
-	}
-
-	if out != nil && r.Data != nil {
-		marshal, err := jsoniter.Marshal(r.Data)
-		if err != nil {
-			return err
-		}
-		err = jsoniter.Unmarshal(marshal, out)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // 获取文件列表
 func (d *GuangYa) getFileList(parentId string, page int) ([]FileInfo, error) {
 	var resp FileListResp
@@ -422,8 +368,8 @@ func (d *GuangYa) getFileList(parentId string, page int) ([]FileInfo, error) {
 	return resp.List, nil
 }
 
-// 获取下载链接
-func (d *GuangYa) getDownloadUrl(fileId string) (string, error) {
+// 获取下载链接 (同时返回 CDN 加速令牌, 参考 guangya-pan-android DownloadResp)
+func (d *GuangYa) getDownloadUrl(fileId string) (*DownloadResp, error) {
 	var resp DownloadResp
 	err := d.apiRequest(http.MethodPost, "/nd.bizuserres.s/v1/get_res_download_url", func(req *resty.Request) {
 		req.SetBody(DownloadReq{
@@ -432,9 +378,12 @@ func (d *GuangYa) getDownloadUrl(fileId string) (string, error) {
 		})
 	}, &resp)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return resp.SignedURL, nil
+	if resp.SignedURL == "" {
+		return nil, errors.New("获取下载链接失败: signedURL 为空")
+	}
+	return &resp, nil
 }
 
 // 获取资产信息
@@ -452,13 +401,50 @@ func (d *GuangYa) getAssets() (*AssetsResp, error) {
 }
 
 // 获取用户信息
+// App 端实测 (guangya-pan-android GuangYaApi.kt): account 域 /v1/user/me 不套
+// {code,msg,data} 信封, 200 响应体直接是 {"sub":..,"name":..,"phone_number":..}。
+// 旧信封解析会导致 data 恒为 null。此处优先裸解析, 兼容回退信封格式。
 func (d *GuangYa) getUserInfo() (*UserInfo, error) {
-	var resp UserInfo
-	err := d.accountRequestNoRefresh(http.MethodGet, "/v1/user/me", nil, &resp)
+	u := accountBaseUrl + "/v1/user/me"
+	req := base.RestyClient.R()
+
+	d.tokenMu.mu.Lock()
+	currentToken := d.tokenMu.token
+	d.tokenMu.mu.Unlock()
+
+	headers := commonHeaders()
+	headers["X-Device-Id"] = d.DeviceId
+	headers["X-Device-Sign"] = deviceSign(d.DeviceId)
+	headers["Authorization"] = "Bearer " + currentToken
+	headers["Did"] = d.DeviceId
+	headers["Dt"] = "4"
+	headers["did"] = d.DeviceId
+	headers["dt"] = "4"
+	headers["accessToken"] = currentToken
+	req.SetHeaders(headers)
+
+	resp, err := req.Execute(http.MethodGet, u)
 	if err != nil {
 		return nil, err
 	}
-	return &resp, nil
+	if !resp.IsSuccess() {
+		return nil, errors.New("获取用户信息失败: " + resp.Status())
+	}
+
+	// 优先按裸对象解析
+	var user UserInfo
+	if err := jsoniter.Unmarshal(resp.Body(), &user); err == nil && user.Sub != "" {
+		return &user, nil
+	}
+	// 回退: 信封格式
+	var r Resp
+	if err := jsoniter.Unmarshal(resp.Body(), &r); err == nil && r.Data != nil {
+		var u2 UserInfo
+		if marshal, err := jsoniter.Marshal(r.Data); err == nil && jsoniter.Unmarshal(marshal, &u2) == nil && u2.Sub != "" {
+			return &u2, nil
+		}
+	}
+	return nil, errors.New("获取用户信息失败: 无法解析响应: " + string(resp.Body()))
 }
 
 // 新建文件夹

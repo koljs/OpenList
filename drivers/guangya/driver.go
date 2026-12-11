@@ -104,16 +104,28 @@ func (d *GuangYa) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 }
 
 func (d *GuangYa) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
-	url, err := d.getDownloadUrl(file.GetID())
+	dl, err := d.getDownloadUrl(file.GetID())
 	if err != nil {
 		return nil, err
 	}
 
+	// CDN 会校验 UA / X-Device-Id / guid / did 与签发签名 URL 的设备一致,
+	// 缺头会被判定非官方客户端或直接降速 (参考 guangya-pan-android ClientHeaders.kt)
+	header := http.Header{
+		"User-Agent":  []string{webUA},
+		"X-Device-Id": []string{d.DeviceId},
+		"guid":        []string{d.DeviceId},
+		"did":         []string{d.DeviceId},
+	}
+	// 账号有高速配额时服务端下发的加速令牌, 带上它 CDN 不降速
+	if dl.SpeedupSignature != "" {
+		header.Set("X-Task-Token", dl.SpeedupSignature)
+		header.Set("X-Speedup-Signature", dl.SpeedupSignature)
+	}
+
 	return &model.Link{
-		URL: url,
-		Header: http.Header{
-			"User-Agent": []string{webUA},
-		},
+		URL:    dl.SignedURL,
+		Header: header,
 	}, nil
 }
 
